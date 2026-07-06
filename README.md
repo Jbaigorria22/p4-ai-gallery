@@ -8,6 +8,11 @@ This project was built as hands-on practice for the **AWS Certified Solutions Ar
 - **S3** stores the images and metadata. Direct access is fully blocked — Block Public Access is on, ACLs are disabled (`BucketOwnerEnforced`), and every object is encrypted server-side (SSE-S3).
 - **CloudFront** is the only path to the content. It uses **Origin Access Control (OAC)**, not the older OAI, to sign every request to S3 with SigV4.
 - The S3 bucket policy only trusts requests carrying this specific distribution's ARN (`AWS:SourceArn` condition) — not "any CloudFront distribution," but *this one*.
+- Objects are organized by prefix, each with a distinct storage strategy:
+  - `gallery/thumbnails/` — S3 Standard (frequent, low-latency access)
+  - `gallery/full-res/` — S3 Intelligent-Tiering (auto-optimizes cost without guessing which images will suddenly get popular)
+  - `gallery/archive/` — transitions to Glacier after 90 days via a lifecycle rule
+  - `metadata/` — one JSON file per image, keyed by ULID
 The result: requesting an object directly from the S3 URL returns `AccessDenied`. Requesting the same object through the CloudFront domain serves it correctly. This was verified manually in both the ClickOps and Terraform phases.
 ## Why it was built twice
 The console (ClickOps) phase came first, on purpose. Before writing a single line of Terraform, every resource — the bucket, the OAC, the distribution, the policy — was created and understood by hand, then torn down cleanly. Only once the *why* behind each setting was clear did the project move to code.
@@ -24,6 +29,7 @@ This ordering matters more than it might seem: Terraform will happily create res
 | Region | Variable with default (`us-east-1`) | Hardcoding works but doesn't scale; a variable keeps the region consistent across every file that needs it |
 | Bucket naming | Hardcoded | S3 bucket names are globally unique — a fixed real name made more sense than a randomized suffix for this project |
 | SSL/TLS Certificate | CloudFront Default (`*.cloudfront.net`) | Cost-optimized for a portfolio project; accepts the trade-off of `TLSv1` as the minimum protocol version. A custom domain + ACM certificate would be required in production to enforce `TLSv1.2+` |
+| Storage tiering | Lifecycle rules by prefix (Intelligent-Tiering for `full-res/`, Glacier at 90 days for `archive/`) | Avoids manually guessing access patterns; `thumbnails/` stays on Standard by default since no rule targets it |
 Explicitly **out of scope** (for now): Lambda/event-driven processing, DynamoDB, a custom domain via Route 53, and WAF. These are cost/complexity the project's current goals don't need — noted as possible P4.5/P5 extensions.
 ## Tech stack
 - **Terraform** `>= 1.9.0`, AWS provider `~> 5.0`
@@ -36,7 +42,7 @@ p4-ai-gallery/
 ├── terraform/
 │   ├── providers.tf     # Terraform + AWS provider config
 │   ├── variables.tf     # aws_region variable
-│   ├── s3_bucket.tf     # bucket, versioning, public access block, ownership, encryption
+│   ├── s3_bucket.tf     # bucket, versioning, public access block, ownership, encryption, lifecycle rules
 │   ├── cloudfront.tf    # OAC, distribution, bucket policy
 │   └── outputs.tf       # CloudFront domain, bucket name
 └── .gitignore           # excludes .terraform/, tfstate, tfvars
@@ -45,7 +51,7 @@ p4-ai-gallery/
 ```bash
 cd terraform
 terraform init
-terraform plan   # review the 8 resources before creating anything
+terraform plan   # review the 9 resources before creating anything
 terraform apply
 ```
 ## Verifying the security boundary
@@ -56,9 +62,24 @@ curl https://<bucket-name>.s3.<aws-region>.amazonaws.com/test.jpg
 # Via CloudFront — expected: the file downloads
 curl https://<cloudfront-domain>/test.jpg -o result.jpg
 ```
-## What's next
-- Storage tiering: `gallery/thumbnails/` (S3 Standard), `gallery/full-res/` (Intelligent-Tiering), `gallery/archive/` (Glacier via lifecycle rule at 90 days)
-- Metadata schema: ULID-based `image_id` (chosen over UUID for lexicographic, timestamp-ordered sorting), storing prompt, model, dimensions, and explicit S3 keys per asset
-- AI image generation pipeline feeding the bucket
+## Sample content
+Three AI-generated images were uploaded as a working demonstration of the full pipeline: each one exists as a thumbnail (`gallery/thumbnails/`), a full-resolution copy (`gallery/full-res/`, picked up by the Intelligent-Tiering rule), and a metadata record (`metadata/`).
+Metadata schema, keyed by [ULID](https://github.com/ulid/spec) (chosen over UUID for its lexicographically sortable, timestamp-encoded IDs):
+```json
+{
+  "image_id": "01KWTD3T1Q7T76NR5362ZB8SAR",
+  "prompt": "surreal astronaut floating in a garden of flowers",
+  "model": "Gemini (Nano Banana)",
+  "created_at": "2026-07-06T00:26:39Z",
+  "dimensions": { "width": 1024, "height": 559 },
+  "file_size_bytes": 250374,
+  "content_type": "image/jpeg",
+  "tags": ["surreal", "astronaut", "flowers"],
+  "storage": {
+    "thumbnail_key": "gallery/thumbnails/01KWTD3T1Q7T76NR5362ZB8SAR.jpg",
+    "fullres_key": "gallery/full-res/01KWTD3T1Q7T76NR5362ZB8SAR.jpg"
+  }
+}
+```
 ---
 *Built as part of ongoing AWS SAA-C03 exam prep — the goal was never just "make it work," but understanding why each piece is configured the way it is.*
